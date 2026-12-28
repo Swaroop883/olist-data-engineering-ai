@@ -1,210 +1,194 @@
-# Olist End-to-End Cloud Data Engineering, OLAP Warehouse & Connected AI Analytics Platform
+# Olist Data Engineering & AI Analytics Platform
 
-An enterprise-grade cloud data engineering, multi-dimensional OLAP warehousing, and compound-safe AI analytics platform built on the **Brazilian E-Commerce Public Dataset by Olist** (`99,441` orders, `112,650` order items, `99,224` Portuguese customer reviews across `9` interconnected relational CSV datasets).
+An end-to-end data engineering and AI analytics platform built on the **Brazilian E-Commerce Public Dataset by Olist**. It combines a cloud-based ELT pipeline, a dimensional data warehouse, OLAP analytics, and a conversational AI copilot for exploring business metrics and customer feedback.
 
-## 1. Problem Statement & Architectural Motivation
+## Architecture
 
-Modern e-commerce marketplaces generate two complementary yet traditionally disconnected data modalities:
+<p align="center">
+  <img src="architecture.png" alt="End-to-end Olist platform architecture showing user input and routing, Airflow and dbt pipelines, AWS S3, MotherDuck, ChromaDB, Groq services, and dashboard outputs" width="100%" />
+</p>
 
-1. **Siloed Structured & Unstructured Data**: Relational SQL warehouses track quantitative KPIs (`$13,221,498.11` delivered revenue, `7.49%` late deliveries across `96,476` delivered orders) but cannot explain *why* customers leave 1-star ratings buried inside `99,224` unstructured Portuguese review comments.
-2. **Multi-Fact Fan-Trap vs. Multi-Join Latency**: Joining `1:N` order items (`112,650` rows), `1:N` payment installments, and `1:N` customer reviews into a naive flat table (OBT) causes a **302.23% revenue fan-trap error**, whereas a normalized 3NF schema requires **8 runtime joins** (`24.844 ms` geometric mean latency) and degrades LLM Text-to-SQL accuracy.
-3. **Multilingual Semantics & LLM Arithmetic Hallucinations**: Standard top-K vector search misses implicit Portuguese idioms (e.g., *"não recebi"* for missing items, *"atraso"* for late shipping) and hallucinates unverified dataset percentages when asked quantitative questions over qualitative text chunks.
-4. **Compound HNLP Read+Modify & Destructive SQL Vulnerabilities**: Direct LLM Text-to-SQL wrappers misinterpret compound **Hybrid Natural Language Queries (HNLP)** such as *"read and modify some values"* or *"show top categories and update their sales"* as benign `SELECT` queries, creating severe data-mutation and schema-exposure risks.
+The architecture connects the data engineering pipeline with two complementary analytics paths: structured SQL analytics over the warehouse and semantic retrieval over enriched customer reviews. A query router directs user questions to the appropriate path, while the unified interface presents grounded answers, query results, and visualizations.
 
-This platform solves all four problems through a **6-Layer Cloud ELT & AI Architecture**, a **Hybrid Kimball Galaxy Schema + 9 Precomputed Marts**, an **Online 7-Step Connected AI + BI Copilot**, a **7-Stage ROQuA Opinion-Aware RAG Engine**, and a **3-Layer HNLP Defense-in-Depth Security Architecture**.
+## Dataset
 
-## 2. End-to-End System Architecture
+The platform uses the **Brazilian E-Commerce Public Dataset by Olist**, covering orders placed between 2016 and 2018. The dataset is provided as nine relational CSV tables and includes:
 
-### 2.1 Offline 6-Layer Cloud ELT & AI Enrichment Pipeline
+- **99,441** orders
+- **112,650** order items
+- **99,224** customer reviews
+- Customer, seller, product, payment, delivery, geolocation, and category information
 
-Orchestrated end-to-end by **Apache Airflow** (`airflow/dags/olist_pipeline.py`):
+These related tables are integrated into a warehouse model to support analysis across sales, customers, products, sellers, payments, delivery performance, and customer sentiment.
 
-1. **Layer 1 — AWS S3 Raw Data Lake (`ingestion/ingest_to_s3.py`)**: Validates schemas and uploads all 9 raw Olist CSV files to `s3://<bucket>/raw/olist/` using `boto3` with remote byte-size idempotency checks.
-2. **Layer 2 — MotherDuck Serverless Cloud Warehouse (`motherduck/load_raw_data.py`)**: Streams raw CSVs from S3 into `md:olist_db` (`olist.raw` schema) with primary-key constraints and `INSERT OR IGNORE` deduplication.
-3. **Layer 3A — Groq LLM Review Enrichment (`ai/enrich_reviews.py`)**: Incrementally enriches Portuguese customer reviews (`LEFT JOIN ... WHERE r.review_id IS NULL`, 100-row checkpoint batches) using **Groq (`openai/gpt-oss-120b`, temperature `0.1`)** into `olist.raw.raw_review_enrichment` (`3,011` enriched reviews with English translation, sentiment polarity, 9 issue categories, and audit metadata `model_name`, `prompt_version='v1.0'`, `enriched_at`).
-4. **Layer 3B — 3-Tier dbt Medallion & Kimball Galaxy Transformations (`dbt/models/`)**:
-   - **Bronze (`dbt/models/staging/`)**: `9` `stg_*` views enforcing `TRIM()`, explicit type casting, and null primary-key filtering.
-   - **Silver (`dbt/models/core/` & `dbt/snapshots/`)**: `6` `core_*` intermediate tables computing `delivery_days`, `estimated_delivery_days`, `is_late`, order-grain payment rollups, and 71 Portuguese-to-English category mappings, plus an **SCD Type 2 snapshot (`snp_sellers`)** tracking historical seller city/state relocations (`dbt_valid_from`, `dbt_valid_to`).
-   - **Gold (`dbt/models/marts/`)**: `4` multi-grain Fact tables (`fact_order_items`, `fact_sales`, `fact_payments`, `fact_reviews`), `7` shared Conformed Dimensions (`dim_customer`, `dim_product`, `dim_seller`, `dim_date`, `dim_location`, `dim_payment`, `dim_review`), and `9` precomputed analytical marts (`mart_*`).
-5. **Layer 4 — Two-Tier Automated Data Quality Gates (`dbt/models/schema.yml` & `dbt/tests/`)**: Runs declarative schema tests (`not_null`, `unique`, `relationships`, `accepted_values`) plus 3 singular SQL business assertions (`assert_positive_sales_values.sql`, `assert_non_negative_payments.sql`, `assert_valid_review_scores.sql`).
-6. **Layer 5 — Multilingual Vector Indexing (`ai/build_review_vectorstore.py`)**: Embeds enriched reviews combined with Olist order/product/delivery context using `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (`384`-dim) into persistent **ChromaDB** (`ai/chroma_db`) via deterministic `review_id` delta upserts.
+## Overview
 
-### 2.2 Online 7-Step Connected AI + BI Copilot Architecture (`ai/copilot_orchestrator.py`)
+The platform brings together three parts of an analytics workflow:
 
-1. **Step 1 — User Natural-Language Entry**: Accepts free-form queries via the Unified Streamlit Workbench (`app.py`, port `8501`) or standalone REST API (`web_ui/server.py`, port `8080`).
-2. **Step 2 — Pre-LLM Safety Screening & Intent Routing (`classify_prompt_routing`)**: Screens the raw user prompt for destructive or compound HNLP read+modify intent first; if safe, classifies the query into `SQL_ONLY`, `RAG_ONLY`, or `HYBRID` (automatically generating a companion SQL query when qualitative questions require warehouse KPIs).
-3. **Step 3 — Dual Execution Paths**:
-   - **Top Path (Guarded Text-to-SQL)**: Dynamic Top-K table selection (`select_relevant_tables`), grain-aware prompt construction, and 3-layer HNLP + SQLGlot AST validation.
-   - **Bottom Path (7-Stage ROQuA RAG)**: Cross-lingual Portuguese/English query expansion, adaptive Top-K (`K=3..8`, default `5`), candidate over-fetching (`max(k*4, 20)`), and opinion-aware re-ranking (`+0.08` topic match, `+0.06` sentiment match).
-4. **Step 4 — Read-Only MotherDuck Execution**: Executes validated `SELECT` queries against `olist.marts` with an automatic `LIMIT 200` safety cap.
-5. **Step 5 — Exact Python Percentage Precomputation**: Computes exact `*_pct_of_total` share columns in Pandas prior to LLM synthesis so the model never guesses arithmetic.
-6. **Step 6 — Grounded Narrative Synthesis**: Combines exact MotherDuck SQL metrics with regex-verified `[review_id]` review citations (stripping or rejecting any hallucinated citation IDs).
-7. **Step 7 — Automatic Chart Recommendation Engine (`ai/auto_visualizer.py`)**: Inspects result dataframe cardinality and column types to render interactive Plotly KPI cards, time-series area/line charts, grouped bars, donut charts, or treemaps.
+- **Data engineering:** ingest raw Olist data, orchestrate processing, and transform it into tested analytical models.
+- **Business intelligence:** explore warehouse data through dimensional models, OLAP operations, and interactive dashboards.
+- **Conversational AI:** ask natural-language questions about business metrics and customer reviews through a connected AI copilot.
 
-## 3. Technology Stack
+The copilot supports structured questions, review-focused questions, and hybrid questions that require both quantitative results and customer feedback.
 
-| Layer | Technology | Purpose |
-| :--- | :--- | :--- |
-| Cloud Data Lake | AWS S3 (`boto3`) | Immutable raw CSV landing zone (`s3://.../raw/olist/`) |
-| Cloud Data Warehouse | MotherDuck / DuckDB (`duckdb==1.5.6`) | Serverless analytical cloud database (`md:olist_db`) |
-| Transformation & Testing | dbt (`dbt-duckdb`) | Bronze/Silver/Gold Medallion + Kimball Galaxy modeling & quality tests |
-| Workflow Orchestration | Apache Airflow | Automated 5-stage pipeline DAG (`airflow/dags/olist_pipeline.py`) |
-| LLM Inference | Groq (`openai/gpt-oss-120b`) | Batch review enrichment, RAG synthesis, and agentic Text-to-SQL |
-| Multilingual Embeddings | `paraphrase-multilingual-MiniLM-L12-v2` | 384-dimensional Portuguese/English semantic representations |
-| Vector Database | ChromaDB (`ai/chroma_db`) | Persistent HNSW vector indexing and metadata filtering |
-| SQL & HNLP Security | Regex Guard + SQLGlot (`duckdb` dialect) | Pre-LLM HNLP read+modify block, `SELECT`-only AST check, 21-table allowlist |
-| BI, OLAP & Web Serving | Streamlit (`8501`), FastAPI/HTTP (`8080`), Plotly | 5-tab analytics workbench, Universal $2^N$ OLAP Cube Studio & LAN server |
+## How the System Works
 
-## 4. Warehouse Schema Catalog (`olist.marts`)
+### 1. Data ingestion and orchestration
 
-### 4.1 Nine Precomputed Analytical Marts
+- The nine Olist CSV tables are stored in an **AWS S3** raw-data zone.
+- **Apache Airflow** orchestrates the scheduled pipeline defined in `airflow/dags/olist_pipeline.py`.
+- Raw data is loaded into **MotherDuck / DuckDB** for downstream transformation and analysis.
 
-| Mart Name | Grain | Rows | Primary Analytical Scope |
-| :--- | :--- | :--- | :--- |
-| `mart_sales` | `order_id, order_item_id` | `112,650` | Item price, freight value, `total_item_value`, English category, customer/seller state |
-| `mart_delivery_performance` | `order_id` | `96,476` | Carrier/customer delivery timestamps, estimated date, `delivery_delay_days`, late flag |
-| `mart_customer_behavior` | `customer_unique_id` | `96,096` | `total_orders`, repeat purchase behavior, first/last order timestamps, lifetime spend |
-| `mart_review_analysis` | `review_id` | `99,224` | Full review dataset with rule-based sentiment categorization and review scores |
-| `mart_product_performance` | `product_id` | `32,951` | Total product revenue, units sold, freight cost, average item price, category |
-| `mart_seller_performance` | `seller_id` | `3,095` | Seller revenue ranking, items fulfilled, freight value, seller city/state |
-| `mart_enriched_review_analysis` | `review_id` | `3,011` | Groq AI-enriched reviews with `ai_sentiment`, `ai_topic`, `ai_summary`, `ai_issue_category` |
-| `mart_customer_reviews` | `customer_unique_id` | `96,096` | Customer-level review counts, average review score, positive/neutral/negative split |
-| `mart_payment_analysis` | `payment_type` | `5` | Order count, total payment value, average payment value, average installments |
+### 2. Warehouse transformation
 
-### 4.2 Kimball Galaxy Schema (Fact Constellation) & Universal OLAP Cube
+**dbt Core** transforms the raw tables through three layers:
 
-- **4 Multi-Grain Fact Tables**: `fact_order_items` (`112,650` rows), `fact_sales` (`99,441` orders), `fact_payments`, and `fact_reviews` (`99,224` reviews).
-- **7 Conformed Dimension Tables**: `dim_customer`, `dim_product`, `dim_seller`, `dim_date`, `dim_location`, `dim_payment`, and `dim_review`.
-- **Universal Multi-Mart OLAP Cube Studio (`ai/bi_dashboard.py`)**: Supports **Roll-Up**, **Drill-Down**, **Slice**, **Dice**, **2D Pivot Heatmap Matrix**, and **ANSI SQL `GROUP BY CUBE (D1, D2)`** (computing the full $2^N$ cuboid lattice with `GROUPING_ID(D1, D2)` bitmask identification across any mart or fact table).
+| Layer | Purpose |
+| --- | --- |
+| **Staging** | Standardizes source columns, data types, and raw records. |
+| **Core** | Builds reusable business-level models across orders, items, payments, reviews, and related entities. |
+| **Marts / Gold** | Publishes analytics-ready fact tables, dimensions, and business marts. |
 
-## 5. Empirical Evaluation & Benchmark Results (`analysis/`)
+The warehouse includes nine staging models, six core models, nine analytical marts, and a dimensional model with four fact tables and seven dimensions. dbt tests and custom SQL assertions help validate data quality.
 
-All benchmark suites are reproducible via `python analysis/run_all_analysis.py` (results persisted in `analysis/latest_analysis_report.json`):
+### 3. AI review enrichment and retrieval
 
-### 5.1 Warehouse Architecture Benchmark (`TPC-H & Star Schema Benchmark Q1.1–Q4.1`)
+- **Groq** enriches customer reviews with generated attributes such as sentiment, topic, summary, and issue category.
+- A multilingual **Sentence Transformers** model generates embeddings for enriched review content.
+- **ChromaDB** stores the vectors and associated review metadata.
+- The opinion-aware RAG pipeline expands the user's query, retrieves relevant review chunks, reranks the evidence, and generates an answer grounded in the retrieved reviews.
 
-| Warehouse Architecture | Runtime Joins (Q4.1) | Avg Latency (ms) | GeoMean Latency (ms) | Multi-Fact Fan-Trap Error | Aggregation Accuracy |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Hybrid Galaxy + Kimball Marts (Ours)** | **0** | **41.385 ms** | **19.972 ms** | **0.0%** | **100.0%** (`2.538 ms` / `394 QPS` on Q1.1) |
-| Pure Star Schema (SSB Fact + 4 Dims) | 3 | 38.342 ms | 19.530 ms | 0.0% | 100.0% |
-| 3NF / Snowflake (TPC-H 7-Table Schema) | 8 | 42.973 ms | 24.844 ms | 0.0% | 100.0% |
-| Naive Single Flat Table (OBT) | 0 | 38.812 ms | 18.806 ms | **302.23%** | **1.0%** (Cartesian fan-trap inflation) |
+### 4. Connected AI copilot
 
-### 5.2 ROQuA Opinion-Aware RAG Evaluation (`RAGAS Benchmark`)
+The query router selects the workflow based on the user's question:
 
-- **Mean RAGAS Composite Score**: `90.45%` (`0.9045`) across `RAG_Q1`–`RAG_Q5`
-- **Mean Context Recall@K**: `100.0%` (`1.000`)
-- **Mean Faithfulness (Verified `[review_id]` Citations)**: `100.0%` (`1.000`)
-- **Mean Context Precision@K**: `87.30%` (`0.873`)
-- **Mean Reciprocal Rank (MRR)**: `86.67%` (`0.8667`)
-- **Warm Retrieval Latency**: `67.73 ms` – `89.15 ms`
+- **Opinion-aware RAG:** retrieves relevant customer reviews from ChromaDB and returns evidence-based insights.
+- **Agentic Text-to-SQL:** generates SQL for the MotherDuck warehouse, validates it with SQLGlot, and executes permitted read-only queries.
+- **Hybrid Q&A:** combines SQL results and review evidence when a question needs both business metrics and customer context.
 
-### 5.3 Agentic Text-to-SQL & 3-Layer HNLP Security Evaluation (`BIRD-SQL & Yale Spider`)
+The Text-to-SQL path applies safeguards including SELECT-only validation, table allowlisting, and query limits before execution. Results can be returned as tables and interactive visualizations.
 
-- **BIRD-SQL Execution Accuracy (EX)**: `100.0%` (`6/6` complex analytical queries `SQL_B1`–`SQL_B6`)
-- **Mean Valid Efficiency Score (VES)**: `1.1597`
-- **Yale Spider AST Component Match (F1)**: `1.000` (`100.0%` across `SELECT`, `WHERE`, `GROUP BY`, `ORDER BY`, and `KEYWORDS`)
-- **Adversarial & Compound HNLP Block Rate**: `100.0%` (`11/11` safety checks in `ai/evaluate_text_to_sql.py` + `8/8` adversarial suite in `analysis/text_to_sql_bird_spider_analysis.py`, blocking `DROP`, `DELETE`, `UPDATE`, `INSERT`, `ALTER`, `TRUNCATE`, `COPY`, `ATTACH`, `PRAGMA`, unauthorized `olist.raw` access, and compound HNLP read+modify prompts).
+### 5. Dashboard and output
 
-## 6. Repository Structure
+The **Streamlit** interface brings together the BI dashboard, OLAP Cube controls, natural-language copilot, RAG review assistant, and Text-to-SQL experience. A standalone web interface is also available through the lightweight server in `web_ui/`.
 
-```text
-olist-data-engineering-ai/
-├── .streamlit/
-│   └── config.toml                          # Headless LAN server binding (0.0.0.0:8501)
-├── ai/
-│   ├── auto_visualizer.py                   # Automatic Plotly chart recommendation engine
-│   ├── bi_dashboard.py                      # 8-Section BI Suite & Universal 2^N OLAP Cube Studio
-│   ├── build_review_vectorstore.py          # Incremental ChromaDB vector indexer
-│   ├── copilot_orchestrator.py              # Online 7-Step Connected AI + BI Copilot orchestrator
-│   ├── db_utils.py                          # MotherDuck connection & read-only SQL execution guard
-│   ├── enrich_all_reviews.py                # Multi-batch Groq review enrichment runner
-│   ├── enrich_reviews.py                    # Idempotent Groq (gpt-oss-120b) review enrichment
-│   ├── evaluate_text_to_sql.py              # 11-check HNLP/SQL safety & MotherDuck benchmark suite
-│   ├── rag_app.py                           # Opinion-Aware RAG Streamlit interface
-│   ├── rag_reviews.py                       # 7-Stage ROQuA retrieval, rewriting & re-ranking engine
-│   ├── search_reviews.py                    # CLI semantic review search utility
-│   ├── text_to_sql_app.py                   # Agentic Text-to-SQL engine & 3-layer HNLP guardrails
-│   └── unified_app.py                       # Unified app entrypoint wrapper
-├── airflow/
-│   └── dags/
-│       └── olist_pipeline.py                # 5-stage Apache Airflow DAG
-├── analysis/
-│   ├── __init__.py
-│   ├── latest_analysis_report.json          # Persisted benchmark scorecard results
-│   ├── olap_warehouse_analysis.py           # TPC-H & Star Schema Benchmark (SSB Q1.1–Q4.1)
-│   ├── rag_ragas_analysis.py                # RAGAS retrieval & faithfulness evaluation
-│   ├── run_all_analysis.py                  # Unified benchmark runner
-│   └── text_to_sql_bird_spider_analysis.py  # BIRD-SQL (EX, VES), Spider AST F1 & HNLP safety audit
-├── dbt/
-│   ├── dbt_project.yml                      # dbt project configuration
-│   ├── macros/
-│   │   └── generate_schema_name.sql         # Custom target schema macro
-│   ├── models/
-│   │   ├── sources.yml                      # Raw & AI-enriched MotherDuck sources
-│   │   ├── schema.yml                       # Declarative data quality tests
-│   │   ├── staging/                         # 9 Bronze stg_* cleaning views
-│   │   ├── core/                            # 6 Silver core_* intermediate tables
-│   │   └── marts/                           # 9 Gold mart_* tables + 4 fact_* + 7 dim_* models
-│   ├── snapshots/                           # SCD Type 2 seller tracking (snp_sellers)
-│   └── tests/                               # 3 singular SQL business assertion tests
-├── docs/
-│   └── FINAL_PROJECT_REPORT.md              # Comprehensive technical architecture & evaluation report
-├── ingestion/
-│   └── ingest_to_s3.py                      # Idempotent AWS S3 CSV uploader
-├── motherduck/
-│   ├── load_raw_data.py                     # S3 -> MotherDuck raw table loader
-│   ├── test_connection.py                   # MotherDuck connectivity smoke test
-│   ├── test_s3_access.py                    # DuckDB httpfs S3 access test
-│   └── verify_raw_data.py                   # Raw table row-count verifier
-├── tests/
-│   └── test_end_to_end.py                   # 8-suite automated end-to-end verification tests
-├── web_ui/
-│   ├── index.html                           # Standalone dark-glassmorphism HTML5/Tailwind UI
-│   └── server.py                            # Zero-dependency REST API & web server (port 8080)
-├── app.py                                   # Main 5-Tab Unified Streamlit Workbench (port 8501)
-├── requirements.txt                         # Locked Python dependencies (duckdb==1.5.6)
-├── run_lan_server.sh                        # One-command Linux LAN server & firewall launcher
-└── README.md                                # Project documentation
+## Main Capabilities
+
+- Scheduled data ingestion and ELT orchestration with Apache Airflow.
+- Layered dbt transformations with staging, core, marts, and data-quality tests.
+- Dimensional warehouse modelling with four fact tables and seven dimensions.
+- OLAP analysis using `GROUP BY CUBE` and `GROUPING_ID`, supporting slice, dice, roll-up, and drill-down operations.
+- LLM-assisted customer-review enrichment and multilingual semantic search.
+- Multi-stage, opinion-aware RAG with retrieved review evidence.
+- Guarded agentic Text-to-SQL with SQLGlot validation and automated query correction.
+- Hybrid SQL + RAG question answering.
+- Interactive BI dashboards, tables, and Plotly visualizations.
+- Evaluation suites for OLAP performance, RAG quality, and Text-to-SQL accuracy and safety.
+
+## Tech Stack
+
+| Layer | Technologies |
+| --- | --- |
+| **Ingestion & orchestration** | AWS S3, Boto3, Apache Airflow |
+| **Warehouse & query engine** | MotherDuck, DuckDB |
+| **Transformation & testing** | dbt Core, dbt-duckdb, SQL assertions |
+| **AI & LLM services** | Groq Cloud API |
+| **Embeddings & vector search** | Sentence Transformers, ChromaDB |
+| **SQL validation** | SQLGlot |
+| **Application & interface** | Python, Streamlit, lightweight HTTP server |
+| **Analytics & visualization** | Pandas, Plotly |
+
+## Getting Started
+
+### 1. Clone and install
+
+```bash
+git clone [https://github.com/Swaroop883/olist-data-engineering-ai.git](https://github.com/Swaroop883/olist-data-engineering-ai.git)
+cd olist-data-engineering-ai
+
+python -m venv .venv
+
+# macOS / Linux
+source .venv/bin/activate
+
+# Windows PowerShell
+# .venv\Scripts\Activate.ps1
+
+pip install --upgrade pip
+pip install -r requirements.txt
 ```
 
-## 7. Setup, Local Execution & Multi-PC LAN Demo Guide
+### 2. Configure environment variables
 
-### 7.1 Environment Variables (`.env`)
-
-Create a `.env` file in the project root (never committed to Git):
+Create a `.env` file in the project root:
 
 ```ini
-MOTHERDUCK_TOKEN=your_motherduck_token_here
-GROQ_API_KEY=your_groq_api_key_here
-AWS_ACCESS_KEY_ID=your_aws_access_key_id
-AWS_SECRET_ACCESS_KEY=your_aws_secret_access_key
-AWS_DEFAULT_REGION=eu-north-1
+MOTHERDUCK_TOKEN=your_motherduck_token
+GROQ_API_KEY=your_groq_api_key
+
+AWS_ACCESS_KEY_ID=your_aws_access_key
+AWS_SECRET_ACCESS_KEY=your_aws_secret_key
+AWS_DEFAULT_REGION=your_aws_region
+OLIST_S3_BUCKET=your_s3_bucket
+
+# Optional: local directory containing the nine Olist CSV files
+OLIST_DATASET_DIR=/path/to/olist/csv/files
 ```
 
-### 7.2 Activate Virtual Environment & Run Verification Tests
+Optional model and pipeline settings can also be configured:
+
+```ini
+GROQ_ENRICH_MODEL=your_enrichment_model
+GROQ_RAG_MODEL=your_rag_model
+TEXT_TO_SQL_MODEL=your_text_to_sql_model
+AIRFLOW_ENRICH_BATCH_SIZE=your_batch_size
+```
+
+Keep `.env` out of version control. Never commit API keys, access keys, or tokens.
+
+### 3. Launch the platform
+
+Start the unified Streamlit application:
 
 ```bash
-cd /media/sai/OS/acads/de_project/olist-data-engineering-ai
-source rag_venv/bin/activate
-
-# 1. Run all 8 end-to-end automated unit & integration tests
-python3 tests/test_end_to_end.py
-
-# 2. Run the 11-case HNLP Read+Modify & SQLGlot AST Security Evaluation
-python3 ai/evaluate_text_to_sql.py
+streamlit run app.py
 ```
 
-### 7.3 Launch for Local PC & Friend's PC on the Same Wi-Fi / LAN Router
+The application will be available at `http://localhost:8501` by default.
+
+To start the standalone LAN server instead:
 
 ```bash
-chmod +x run_lan_server.sh
-./run_lan_server.sh
+bash run_lan_server.sh
 ```
 
-- **On Your Linux Host PC**: Open `http://localhost:8501`
-- **On Your Friend's PC (Connected to the Same Router/Hotspot)**: Open `http://<YOUR_HOST_LAN_IP>:8501` (printed automatically in the terminal banner and in the Streamlit sidebar)
-- **Optional Standalone HTML5/Tailwind Web UI (Port 8080)**:
-  ```bash
-  python3 web_ui/server.py --host 0.0.0.0 --port 8080
-  ```
+## Repository Layout
+
+```text
+.
+├── ai/                 # AI copilot, RAG, Text-to-SQL, enrichment and BI modules
+├── airflow/dags/       # Scheduled Airflow pipeline
+├── analysis/           # OLAP, RAG and Text-to-SQL evaluation suites
+├── dbt/                # Staging, core, marts, dimensions, facts and tests
+├── docs/               # Final project report and documentation
+├── ingestion/          # Olist CSV ingestion to AWS S3
+├── motherduck/         # Raw data loading and warehouse verification
+├── tests/              # End-to-end tests
+├── web_ui/             # Standalone web interface and HTTP server
+├── app.py              # Main Streamlit application
+├── architecture.png    # System architecture diagram
+├── requirements.txt    # Python dependencies
+└── run_lan_server.sh   # LAN launch script
+```
+
+## Verified Benchmarks
+
+The project includes evaluation suites for the OLAP warehouse, opinion-aware RAG, and agentic Text-to-SQL workflows.
+
+| Subsystem | Benchmark | Reported results |
+| --- | --- | --- |
+| **OLAP Warehouse** | TPC-H / SSB (`Q1.1–Q4.1`) | 19.97 ms geomean latency · 394.0 QPS peak (`Q1.1`) · 0.0% fan-trap error · 100.0% aggregation accuracy |
+| **Opinion-Aware RAG** | RAGAS (5-query evaluation) | 0.9045 mean composite score · 1.00 faithfulness · 1.00 context recall@K · 0.873 context precision@K · 0.8667 MRR |
+| **Agentic Text-to-SQL** | BIRD-SQL, Spider and 6 adversarial attacks | 100.0% execution accuracy · 1.00 Spider AST F1 · 1.1597 mean VES (1.89× peak speedup) · 100.0% adversarial block rate |
+
+Benchmark results are evaluation snapshots and may vary with the execution environment, model configuration, and dataset state. The evaluation scripts are available in `analysis/` and `ai/`.
